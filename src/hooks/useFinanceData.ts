@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { onAuthStateChanged, User } from "firebase/auth";
+import { onAuthStateChanged, signOut as firebaseSignOut, User } from "firebase/auth";
 import {
   addDoc,
   collection,
@@ -27,6 +27,42 @@ import {
   UserProfile,
 } from "../types/finance";
 
+export type AuthMode = "none" | "firebase" | "server" | "guest";
+
+const GUEST_ACTIVE_KEY = "spendsmart_guest_active";
+const GUEST_DATA_KEY = "spendsmart_guest_ledger_v1";
+
+interface GuestLedgerStore {
+  monthlyLimit: number;
+  incomes: IncomeRecord[];
+  expenses: ExpenseRecord[];
+  budgets: CategoryBudgetRecord[];
+  goals: SavingsGoalRecord[];
+}
+
+function readGuestLedger(): GuestLedgerStore {
+  try {
+    const raw = localStorage.getItem(GUEST_DATA_KEY);
+    if (!raw) {
+      return { monthlyLimit: 0, incomes: [], expenses: [], budgets: [], goals: [] };
+    }
+    const parsed = JSON.parse(raw) as Partial<GuestLedgerStore>;
+    return {
+      monthlyLimit: typeof parsed.monthlyLimit === "number" ? parsed.monthlyLimit : 0,
+      incomes: Array.isArray(parsed.incomes) ? parsed.incomes : [],
+      expenses: Array.isArray(parsed.expenses) ? parsed.expenses : [],
+      budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
+      goals: Array.isArray(parsed.goals) ? parsed.goals : [],
+    };
+  } catch {
+    return { monthlyLimit: 0, incomes: [], expenses: [], budgets: [], goals: [] };
+  }
+}
+
+function writeGuestLedger(data: GuestLedgerStore): void {
+  localStorage.setItem(GUEST_DATA_KEY, JSON.stringify(data));
+}
+
 function sanitizeString(val: string, maxLen: number, fallback = ""): string {
   const trimmed = (val || "").trim();
   if (!trimmed) return fallback;
@@ -40,8 +76,21 @@ function clampAmount(val: number, min = 0): number {
 }
 
 export function useFinanceData() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseReady, setFirebaseReady] = useState(false);
+
+  const [serverUser, setServerUser] = useState<UserProfile | null>(null);
+  const [serverToken, setServerToken] = useState<string | null>(null);
+  const [serverReady, setServerReady] = useState(false);
+
+  const [isGuest, setIsGuest] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(GUEST_ACTIVE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [incomes, setIncomes] = useState<IncomeRecord[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
@@ -50,50 +99,152 @@ export function useFinanceData() {
   const [dataLoading, setDataLoading] = useState(false);
   const [asyncError, setAsyncError] = useState<Error | null>(null);
 
-  // Throw Firestore errors cleanly to React ErrorBoundary
   if (asyncError) {
     throw asyncError;
   }
 
+  // 1. Subscribe to Firebase Auth
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (firebaseUser) => {
-      setUser(firebaseUser);
-      setAuthReady(true);
-      if (!firebaseUser) {
-        setProfile(null);
-        setIncomes([]);
-        setExpenses([]);
-        setBudgets([]);
-        setGoals([]);
-        setDataLoading(false);
-      }
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUser(fbUser);
+      setFirebaseReady(true);
     });
     return unsub;
   }, []);
 
-  const uid = user?.uid ?? null;
-  const isVerified = Boolean(user?.emailVerified);
-
-  // Bootstrap user profile and subscribe to real-time collections
+  // 2. Check existing server session cookie
   useEffect(() => {
-    if (!authReady || !uid || !user || !isVerified) return;
+    let active = true;
+    fetch("/api/auth/me", { credentials: "include" })
+      .then((res) => (res.ok ? res.json() : { user: null }))
+      .then((data: { user?: UserProfile | null }) => {
+        if (!active) return;
+        setServerUser(data.user || null);
+        setServerReady(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setServerReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
+  const authReady = firebaseReady && serverReady;
+  const firebaseVerified = Boolean(firebaseUser && firebaseUser.emailVerified);
+
+  let authMode: AuthMode = "none";
+  if (firebaseVerified) {
+    authMode = "firebase";
+  } else if (serverUser) {
+    authMode = "server";
+  } else if (isGuest) {
+    authMode = "guest";
+  }
+
+  const serverFetch = useCallback(
+    async (url: string, options: RequestInit = {}) => {
+      const headers = new Headers(options.headers || {});
+      headers.set("Content-Type", "application/json");
+      headers.set("X-Requested-With", "SpendSmart-Web");
+      if (serverToken) {
+        headers.set("Authorization", `Bearer ${serverToken}`);
+      }
+      const res = await fetch(url, {
+        ...options,
+        headers,
+        credentials: "include",
+      });
+      const json = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(json.error || `Request failed (${res.status})`);
+      }
+      return json;
+    },
+    [serverToken]
+  );
+
+  // Sync ledger when authMode changes
+  useEffect(() => {
+    if (!authReady) return;
+
+    if (authMode === "none") {
+      setProfile(null);
+      setIncomes([]);
+      setExpenses([]);
+      setBudgets([]);
+      setGoals([]);
+      setDataLoading(false);
+      return;
+    }
+
+    if (authMode === "guest") {
+      const guestData = readGuestLedger();
+      setProfile({
+        uid: "guest",
+        displayName: "Guest User",
+        email: "Saved locally in this browser",
+        monthlyLimit: guestData.monthlyLimit,
+      });
+      setIncomes([...guestData.incomes].sort((a, b) => b.date.localeCompare(a.date)));
+      setExpenses([...guestData.expenses].sort((a, b) => b.date.localeCompare(a.date)));
+      setBudgets(guestData.budgets);
+      setGoals([...guestData.goals].sort((a, b) => a.targetDate.localeCompare(b.targetDate)));
+      setDataLoading(false);
+      return;
+    }
+
+    if (authMode === "server") {
+      let cancelled = false;
+      setDataLoading(true);
+      serverFetch("/api/ledger")
+        .then((data) => {
+          if (cancelled) return;
+          const typed = data as {
+            profile: UserProfile;
+            incomes: IncomeRecord[];
+            expenses: ExpenseRecord[];
+            budgets: CategoryBudgetRecord[];
+            goals: SavingsGoalRecord[];
+          };
+          setProfile(typed.profile);
+          setIncomes(typed.incomes || []);
+          setExpenses(typed.expenses || []);
+          setBudgets(typed.budgets || []);
+          setGoals(typed.goals || []);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            console.error("Failed to load server ledger:", err);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setDataLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // authMode === "firebase"
+    if (!firebaseUser) return;
+    const uid = firebaseUser.uid;
     let cancelled = false;
     setDataLoading(true);
 
     const userDocRef = doc(db, "users", uid);
-
     const ensureProfile = async () => {
       try {
         const snap = await getDoc(userDocRef);
         if (!snap.exists() && !cancelled) {
           const fallbackName = sanitizeString(
-            user.displayName || user.email?.split("@")[0] || "Student",
+            firebaseUser.displayName || firebaseUser.email?.split("@")[0] || "User",
             SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH,
-            "Student"
+            "User"
           );
           const safeEmail = sanitizeString(
-            user.email || "user@spendsmart.app",
+            firebaseUser.email || "user@spendsmart.app",
             SCHEMA_CONSTRAINTS.MAX_EMAIL_LENGTH,
             "user@spendsmart.app"
           );
@@ -140,7 +291,10 @@ export function useFinanceData() {
     const unsubIncomes = onSnapshot(
       query(collection(db, incomesPath), where("userId", "==", uid), limit(250)),
       (snap) => {
-        const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<IncomeRecord, "id">) }));
+        const rows = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<IncomeRecord, "id">),
+        }));
         rows.sort((a, b) => b.date.localeCompare(a.date));
         setIncomes(rows);
       },
@@ -157,7 +311,10 @@ export function useFinanceData() {
     const unsubExpenses = onSnapshot(
       query(collection(db, expensesPath), where("userId", "==", uid), limit(500)),
       (snap) => {
-        const rows = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ExpenseRecord, "id">) }));
+        const rows = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ExpenseRecord, "id">),
+        }));
         rows.sort((a, b) => b.date.localeCompare(a.date));
         setExpenses(rows);
       },
@@ -217,31 +374,80 @@ export function useFinanceData() {
       unsubBudgets();
       unsubGoals();
     };
-  }, [authReady, uid, user, isVerified]);
+  }, [authReady, authMode, firebaseUser, serverFetch]);
 
-  const refreshUser = useCallback(async () => {
-    if (!auth.currentUser) return;
-    await auth.currentUser.reload();
-    setUser({ ...auth.currentUser } as User);
+  // Auth Actions
+  const registerWithEmail = useCallback(
+    async (displayName: string, email: string, password: string) => {
+      const data = (await serverFetch("/api/auth/register", {
+        method: "POST",
+        body: JSON.stringify({ displayName, email, password }),
+      })) as { user: UserProfile; token: string };
+      localStorage.removeItem(GUEST_ACTIVE_KEY);
+      setIsGuest(false);
+      setServerToken(data.token);
+      setServerUser(data.user);
+    },
+    [serverFetch]
+  );
+
+  const loginWithEmail = useCallback(
+    async (email: string, password: string) => {
+      const data = (await serverFetch("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      })) as { user: UserProfile; token: string };
+      localStorage.removeItem(GUEST_ACTIVE_KEY);
+      setIsGuest(false);
+      setServerToken(data.token);
+      setServerUser(data.user);
+    },
+    [serverFetch]
+  );
+
+  const continueAsGuest = useCallback(() => {
+    localStorage.setItem(GUEST_ACTIVE_KEY, "true");
+    setIsGuest(true);
   }, []);
 
-  const ensureUserProfileDoc = useCallback(async () => {
-    if (!uid || !user) return;
-    const userDocRef = doc(db, "users", uid);
+  const signOutAll = useCallback(async () => {
+    localStorage.removeItem(GUEST_ACTIVE_KEY);
+    setIsGuest(false);
+    setServerToken(null);
+    setServerUser(null);
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        headers: { "X-Requested-With": "SpendSmart-Web" },
+        credentials: "include",
+      });
+    } catch {
+      // ignore network error on logout
+    }
+    if (auth.currentUser) {
+      await firebaseSignOut(auth);
+    }
+  }, []);
+
+  const fbUid = firebaseUser?.uid ?? null;
+
+  const ensureFirebaseUserDoc = useCallback(async () => {
+    if (!fbUid || !firebaseUser) return;
+    const userDocRef = doc(db, "users", fbUid);
     const snap = await getDoc(userDocRef);
     if (!snap.exists()) {
       const fallbackName = sanitizeString(
-        user.displayName || user.email?.split("@")[0] || "User",
+        firebaseUser.displayName || firebaseUser.email?.split("@")[0] || "User",
         SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH,
         "User"
       );
       const safeEmail = sanitizeString(
-        user.email || "user@spendsmart.app",
+        firebaseUser.email || "user@spendsmart.app",
         SCHEMA_CONSTRAINTS.MAX_EMAIL_LENGTH,
         "user@spendsmart.app"
       );
       await setDoc(userDocRef, {
-        uid,
+        uid: fbUid,
         displayName: fallbackName,
         email: safeEmail,
         monthlyLimit: 0,
@@ -249,34 +455,53 @@ export function useFinanceData() {
         updatedAt: serverTimestamp(),
       });
     }
-  }, [uid, user]);
+  }, [fbUid, firebaseUser]);
 
+  // Ledger Mutations
   const updateMonthlyLimit = useCallback(
     async (monthlyLimit: number) => {
-      if (!uid) return;
-      const path = `users/${uid}`;
-      try {
-        await ensureUserProfileDoc();
-        await updateDoc(doc(db, "users", uid), {
-          monthlyLimit: clampAmount(monthlyLimit, 0),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      const cleanLimit = clampAmount(monthlyLimit, 0);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.monthlyLimit = cleanLimit;
+        writeGuestLedger(store);
+        setProfile((prev) => (prev ? { ...prev, monthlyLimit: cleanLimit } : prev));
+        return;
+      }
+      if (authMode === "server") {
+        const data = (await serverFetch("/api/ledger/profile", {
+          method: "PATCH",
+          body: JSON.stringify({ monthlyLimit: cleanLimit }),
+        })) as { profile: UserProfile };
+        setProfile(data.profile);
+        return;
+      }
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}`;
+        try {
+          await ensureFirebaseUserDoc();
+          await updateDoc(doc(db, "users", fbUid), {
+            monthlyLimit: cleanLimit,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
       }
     },
-    [uid, ensureUserProfileDoc]
+    [authMode, fbUid, ensureFirebaseUserDoc, serverFetch]
   );
 
   const addIncome = useCallback(
     async (payload: { source: string; amount: number; date: string; description: string }) => {
-      if (!uid) return;
       const cleanSource = sanitizeString(
         payload.source,
         SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH,
         "Income"
       );
       const cleanAmount = clampAmount(payload.amount, 1);
+      const cleanDesc = sanitizeString(payload.description, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, "");
+
       if (
         isDuplicateIncome(incomes, {
           source: cleanSource,
@@ -289,23 +514,57 @@ export function useFinanceData() {
         );
       }
 
-      const path = `users/${uid}/incomes`;
-      try {
-        await ensureUserProfileDoc();
-        await addDoc(collection(db, path), {
-          userId: uid,
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        const record: IncomeRecord = {
+          id: `inc_${crypto.randomUUID()}`,
+          userId: "guest",
           source: cleanSource,
           amount: cleanAmount,
           date: payload.date,
-          description: sanitizeString(payload.description, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, ""),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
+          description: cleanDesc,
+        };
+        store.incomes.push(record);
+        writeGuestLedger(store);
+        setIncomes([...store.incomes].sort((a, b) => b.date.localeCompare(a.date)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch("/api/ledger/incomes", {
+          method: "POST",
+          body: JSON.stringify({
+            source: cleanSource,
+            amount: cleanAmount,
+            date: payload.date,
+            description: cleanDesc,
+          }),
+        })) as { income: IncomeRecord };
+        setIncomes((prev) =>
+          [data.income, ...prev].sort((a, b) => b.date.localeCompare(a.date))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/incomes`;
+        try {
+          await ensureFirebaseUserDoc();
+          await addDoc(collection(db, path), {
+            userId: fbUid,
+            source: cleanSource,
+            amount: cleanAmount,
+            date: payload.date,
+            description: cleanDesc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        }
       }
     },
-    [uid, incomes, ensureUserProfileDoc]
+    [authMode, fbUid, incomes, ensureFirebaseUserDoc, serverFetch]
   );
 
   const updateIncome = useCallback(
@@ -313,13 +572,14 @@ export function useFinanceData() {
       id: string,
       payload: { source: string; amount: number; date: string; description: string }
     ) => {
-      if (!uid) return;
       const cleanSource = sanitizeString(
         payload.source,
         SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH,
         "Income"
       );
       const cleanAmount = clampAmount(payload.amount, 1);
+      const cleanDesc = sanitizeString(payload.description, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, "");
+
       if (
         isDuplicateIncome(
           incomes,
@@ -332,33 +592,84 @@ export function useFinanceData() {
         );
       }
 
-      const path = `users/${uid}/incomes/${id}`;
-      try {
-        await updateDoc(doc(db, `users/${uid}/incomes`, id), {
-          source: cleanSource,
-          amount: cleanAmount,
-          date: payload.date,
-          description: sanitizeString(payload.description, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, ""),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.incomes = store.incomes.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                source: cleanSource,
+                amount: cleanAmount,
+                date: payload.date,
+                description: cleanDesc,
+              }
+            : item
+        );
+        writeGuestLedger(store);
+        setIncomes([...store.incomes].sort((a, b) => b.date.localeCompare(a.date)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch(`/api/ledger/incomes/${id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            source: cleanSource,
+            amount: cleanAmount,
+            date: payload.date,
+            description: cleanDesc,
+          }),
+        })) as { income: IncomeRecord };
+        setIncomes((prev) =>
+          prev
+            .map((item) => (item.id === id ? data.income : item))
+            .sort((a, b) => b.date.localeCompare(a.date))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/incomes/${id}`;
+        try {
+          await updateDoc(doc(db, `users/${fbUid}/incomes`, id), {
+            source: cleanSource,
+            amount: cleanAmount,
+            date: payload.date,
+            description: cleanDesc,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
       }
     },
-    [uid, incomes]
+    [authMode, fbUid, incomes, serverFetch]
   );
 
   const deleteIncome = useCallback(
     async (id: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/incomes/${id}`;
-      try {
-        await deleteDoc(doc(db, `users/${uid}/incomes`, id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.incomes = store.incomes.filter((i) => i.id !== id);
+        writeGuestLedger(store);
+        setIncomes([...store.incomes].sort((a, b) => b.date.localeCompare(a.date)));
+        return;
+      }
+      if (authMode === "server") {
+        await serverFetch(`/api/ledger/incomes/${id}`, { method: "DELETE" });
+        setIncomes((prev) => prev.filter((i) => i.id !== id));
+        return;
+      }
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/incomes/${id}`;
+        try {
+          await deleteDoc(doc(db, `users/${fbUid}/incomes`, id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        }
       }
     },
-    [uid]
+    [authMode, fbUid, serverFetch]
   );
 
   const addExpense = useCallback(
@@ -370,9 +681,10 @@ export function useFinanceData() {
       date: string;
       notes: string;
     }) => {
-      if (!uid) return;
       const cleanName = sanitizeString(payload.name, SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH, "Expense");
       const cleanAmount = clampAmount(payload.amount, 1);
+      const cleanNotes = sanitizeString(payload.notes, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, "");
+
       if (
         isDuplicateExpense(expenses, {
           name: cleanName,
@@ -386,25 +698,63 @@ export function useFinanceData() {
         );
       }
 
-      const path = `users/${uid}/expenses`;
-      try {
-        await ensureUserProfileDoc();
-        await addDoc(collection(db, path), {
-          userId: uid,
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        const record: ExpenseRecord = {
+          id: `exp_${crypto.randomUUID()}`,
+          userId: "guest",
           name: cleanName,
           amount: cleanAmount,
           category: payload.category,
           paymentMethod: payload.paymentMethod,
           date: payload.date,
-          notes: sanitizeString(payload.notes, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, ""),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
+          notes: cleanNotes,
+        };
+        store.expenses.push(record);
+        writeGuestLedger(store);
+        setExpenses([...store.expenses].sort((a, b) => b.date.localeCompare(a.date)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch("/api/ledger/expenses", {
+          method: "POST",
+          body: JSON.stringify({
+            name: cleanName,
+            amount: cleanAmount,
+            category: payload.category,
+            paymentMethod: payload.paymentMethod,
+            date: payload.date,
+            notes: cleanNotes,
+          }),
+        })) as { expense: ExpenseRecord };
+        setExpenses((prev) =>
+          [data.expense, ...prev].sort((a, b) => b.date.localeCompare(a.date))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/expenses`;
+        try {
+          await ensureFirebaseUserDoc();
+          await addDoc(collection(db, path), {
+            userId: fbUid,
+            name: cleanName,
+            amount: cleanAmount,
+            category: payload.category,
+            paymentMethod: payload.paymentMethod,
+            date: payload.date,
+            notes: cleanNotes,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        }
       }
     },
-    [uid, expenses, ensureUserProfileDoc]
+    [authMode, fbUid, expenses, ensureFirebaseUserDoc, serverFetch]
   );
 
   const updateExpense = useCallback(
@@ -419,9 +769,10 @@ export function useFinanceData() {
         notes: string;
       }
     ) => {
-      if (!uid) return;
       const cleanName = sanitizeString(payload.name, SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH, "Expense");
       const cleanAmount = clampAmount(payload.amount, 1);
+      const cleanNotes = sanitizeString(payload.notes, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, "");
+
       if (
         isDuplicateExpense(
           expenses,
@@ -439,80 +790,190 @@ export function useFinanceData() {
         );
       }
 
-      const path = `users/${uid}/expenses/${id}`;
-      try {
-        await updateDoc(doc(db, `users/${uid}/expenses`, id), {
-          name: cleanName,
-          amount: cleanAmount,
-          category: payload.category,
-          paymentMethod: payload.paymentMethod,
-          date: payload.date,
-          notes: sanitizeString(payload.notes, SCHEMA_CONSTRAINTS.MAX_NOTES_LENGTH, ""),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.expenses = store.expenses.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                name: cleanName,
+                amount: cleanAmount,
+                category: payload.category,
+                paymentMethod: payload.paymentMethod,
+                date: payload.date,
+                notes: cleanNotes,
+              }
+            : item
+        );
+        writeGuestLedger(store);
+        setExpenses([...store.expenses].sort((a, b) => b.date.localeCompare(a.date)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch(`/api/ledger/expenses/${id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            name: cleanName,
+            amount: cleanAmount,
+            category: payload.category,
+            paymentMethod: payload.paymentMethod,
+            date: payload.date,
+            notes: cleanNotes,
+          }),
+        })) as { expense: ExpenseRecord };
+        setExpenses((prev) =>
+          prev
+            .map((item) => (item.id === id ? data.expense : item))
+            .sort((a, b) => b.date.localeCompare(a.date))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/expenses/${id}`;
+        try {
+          await updateDoc(doc(db, `users/${fbUid}/expenses`, id), {
+            name: cleanName,
+            amount: cleanAmount,
+            category: payload.category,
+            paymentMethod: payload.paymentMethod,
+            date: payload.date,
+            notes: cleanNotes,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
       }
     },
-    [uid, expenses]
+    [authMode, fbUid, expenses, serverFetch]
   );
 
   const deleteExpense = useCallback(
     async (id: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/expenses/${id}`;
-      try {
-        await deleteDoc(doc(db, `users/${uid}/expenses`, id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.expenses = store.expenses.filter((e) => e.id !== id);
+        writeGuestLedger(store);
+        setExpenses([...store.expenses].sort((a, b) => b.date.localeCompare(a.date)));
+        return;
+      }
+      if (authMode === "server") {
+        await serverFetch(`/api/ledger/expenses/${id}`, { method: "DELETE" });
+        setExpenses((prev) => prev.filter((e) => e.id !== id));
+        return;
+      }
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/expenses/${id}`;
+        try {
+          await deleteDoc(doc(db, `users/${fbUid}/expenses`, id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        }
       }
     },
-    [uid]
+    [authMode, fbUid, serverFetch]
   );
 
   const saveCategoryBudget = useCallback(
     async (payload: { category: ExpenseCategory; month: string; limitAmount: number }) => {
-      if (!uid) return;
       const docId = `${payload.month}_${payload.category.replace(/\s+/g, "_")}`;
-      const path = `users/${uid}/budgets/${docId}`;
-      const existing = budgets.find((b) => b.id === docId);
-      try {
-        await ensureUserProfileDoc();
-        if (existing) {
-          await updateDoc(doc(db, `users/${uid}/budgets`, docId), {
-            category: payload.category,
-            month: payload.month,
-            limitAmount: clampAmount(payload.limitAmount, 1),
-            updatedAt: serverTimestamp(),
-          });
+      const cleanLimit = clampAmount(payload.limitAmount, 1);
+
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        const exists = store.budgets.some((b) => b.id === docId);
+        if (exists) {
+          store.budgets = store.budgets.map((b) =>
+            b.id === docId ? { ...b, limitAmount: cleanLimit } : b
+          );
         } else {
-          await setDoc(doc(db, `users/${uid}/budgets`, docId), {
-            userId: uid,
+          store.budgets.push({
+            id: docId,
+            userId: "guest",
             category: payload.category,
             month: payload.month,
-            limitAmount: clampAmount(payload.limitAmount, 1),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
+            limitAmount: cleanLimit,
           });
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, path);
+        writeGuestLedger(store);
+        setBudgets([...store.budgets]);
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch("/api/ledger/budgets", {
+          method: "PUT",
+          body: JSON.stringify({
+            category: payload.category,
+            month: payload.month,
+            limitAmount: cleanLimit,
+          }),
+        })) as { budget: CategoryBudgetRecord };
+        setBudgets((prev) => {
+          const exists = prev.some((b) => b.id === data.budget.id);
+          return exists
+            ? prev.map((b) => (b.id === data.budget.id ? data.budget : b))
+            : [...prev, data.budget];
+        });
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/budgets/${docId}`;
+        const existing = budgets.find((b) => b.id === docId);
+        try {
+          await ensureFirebaseUserDoc();
+          if (existing) {
+            await updateDoc(doc(db, `users/${fbUid}/budgets`, docId), {
+              category: payload.category,
+              month: payload.month,
+              limitAmount: cleanLimit,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(doc(db, `users/${fbUid}/budgets`, docId), {
+              userId: fbUid,
+              category: payload.category,
+              month: payload.month,
+              limitAmount: cleanLimit,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, path);
+        }
       }
     },
-    [uid, budgets, ensureUserProfileDoc]
+    [authMode, fbUid, budgets, ensureFirebaseUserDoc, serverFetch]
   );
 
   const deleteCategoryBudget = useCallback(
     async (id: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/budgets/${id}`;
-      try {
-        await deleteDoc(doc(db, `users/${uid}/budgets`, id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.budgets = store.budgets.filter((b) => b.id !== id);
+        writeGuestLedger(store);
+        setBudgets([...store.budgets]);
+        return;
+      }
+      if (authMode === "server") {
+        await serverFetch(`/api/ledger/budgets/${id}`, { method: "DELETE" });
+        setBudgets((prev) => prev.filter((b) => b.id !== id));
+        return;
+      }
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/budgets/${id}`;
+        try {
+          await deleteDoc(doc(db, `users/${fbUid}/budgets`, id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        }
       }
     },
-    [uid]
+    [authMode, fbUid, serverFetch]
   );
 
   const addSavingsGoal = useCallback(
@@ -522,47 +983,113 @@ export function useFinanceData() {
       currentAmount: number;
       targetDate: string;
     }) => {
-      if (!uid) return;
-      const path = `users/${uid}/savingsGoals`;
+      const cleanTitle = sanitizeString(
+        payload.title,
+        SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH,
+        "Savings Goal"
+      );
       const target = clampAmount(payload.targetAmount, 1);
       const current = clampAmount(payload.currentAmount, 0);
-      const status = current >= target ? "completed" : "active";
-      try {
-        await ensureUserProfileDoc();
-        await addDoc(collection(db, path), {
-          userId: uid,
-          title: sanitizeString(payload.title, SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH, "Savings Goal"),
+      const status: "active" | "completed" = current >= target ? "completed" : "active";
+
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.goals.push({
+          id: `goal_${crypto.randomUUID()}`,
+          userId: "guest",
+          title: cleanTitle,
           targetAmount: target,
           currentAmount: current,
           targetDate: payload.targetDate,
           status,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
         });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
+        writeGuestLedger(store);
+        setGoals([...store.goals].sort((a, b) => a.targetDate.localeCompare(b.targetDate)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch("/api/ledger/goals", {
+          method: "POST",
+          body: JSON.stringify({
+            title: cleanTitle,
+            targetAmount: target,
+            currentAmount: current,
+            targetDate: payload.targetDate,
+          }),
+        })) as { goal: SavingsGoalRecord };
+        setGoals((prev) =>
+          [...prev, data.goal].sort((a, b) => a.targetDate.localeCompare(b.targetDate))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/savingsGoals`;
+        try {
+          await ensureFirebaseUserDoc();
+          await addDoc(collection(db, path), {
+            userId: fbUid,
+            title: cleanTitle,
+            targetAmount: target,
+            currentAmount: current,
+            targetDate: payload.targetDate,
+            status,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        }
       }
     },
-    [uid, ensureUserProfileDoc]
+    [authMode, fbUid, ensureFirebaseUserDoc, serverFetch]
   );
 
   const contributeToGoal = useCallback(
     async (goal: SavingsGoalRecord, addAmount: number) => {
-      if (!uid || goal.status === "completed") return;
-      const path = `users/${uid}/savingsGoals/${goal.id}`;
+      if (goal.status === "completed") return;
       const nextAmount = clampAmount(goal.currentAmount + addAmount, 0);
-      const nextStatus = nextAmount >= goal.targetAmount ? "completed" : "active";
-      try {
-        await updateDoc(doc(db, `users/${uid}/savingsGoals`, goal.id), {
-          currentAmount: nextAmount,
-          status: nextStatus,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      const nextStatus: "active" | "completed" =
+        nextAmount >= goal.targetAmount ? "completed" : "active";
+
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.goals = store.goals.map((g) =>
+          g.id === goal.id ? { ...g, currentAmount: nextAmount, status: nextStatus } : g
+        );
+        writeGuestLedger(store);
+        setGoals([...store.goals].sort((a, b) => a.targetDate.localeCompare(b.targetDate)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch(`/api/ledger/goals/${goal.id}/contribute`, {
+          method: "POST",
+          body: JSON.stringify({ addAmount }),
+        })) as { goal: SavingsGoalRecord };
+        setGoals((prev) =>
+          prev
+            .map((g) => (g.id === goal.id ? data.goal : g))
+            .sort((a, b) => a.targetDate.localeCompare(b.targetDate))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/savingsGoals/${goal.id}`;
+        try {
+          await updateDoc(doc(db, `users/${fbUid}/savingsGoals`, goal.id), {
+            currentAmount: nextAmount,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
       }
     },
-    [uid]
+    [authMode, fbUid, serverFetch]
   );
 
   const updateSavingsGoal = useCallback(
@@ -575,51 +1102,111 @@ export function useFinanceData() {
         targetDate: string;
       }
     ) => {
-      if (!uid || goal.status === "completed") return;
-      const path = `users/${uid}/savingsGoals/${goal.id}`;
+      if (goal.status === "completed") return;
+      const cleanTitle = sanitizeString(
+        payload.title,
+        SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH,
+        "Savings Goal"
+      );
       const target = clampAmount(payload.targetAmount, 1);
       const current = clampAmount(payload.currentAmount, 0);
-      const nextStatus = current >= target ? "completed" : "active";
-      try {
-        await updateDoc(doc(db, `users/${uid}/savingsGoals`, goal.id), {
-          title: sanitizeString(payload.title, SCHEMA_CONSTRAINTS.MAX_NAME_LENGTH, "Savings Goal"),
-          targetAmount: target,
-          currentAmount: current,
-          targetDate: payload.targetDate,
-          status: nextStatus,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      const nextStatus: "active" | "completed" = current >= target ? "completed" : "active";
+
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.goals = store.goals.map((g) =>
+          g.id === goal.id
+            ? {
+                ...g,
+                title: cleanTitle,
+                targetAmount: target,
+                currentAmount: current,
+                targetDate: payload.targetDate,
+                status: nextStatus,
+              }
+            : g
+        );
+        writeGuestLedger(store);
+        setGoals([...store.goals].sort((a, b) => a.targetDate.localeCompare(b.targetDate)));
+        return;
+      }
+
+      if (authMode === "server") {
+        const data = (await serverFetch(`/api/ledger/goals/${goal.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            title: cleanTitle,
+            targetAmount: target,
+            currentAmount: current,
+            targetDate: payload.targetDate,
+          }),
+        })) as { goal: SavingsGoalRecord };
+        setGoals((prev) =>
+          prev
+            .map((g) => (g.id === goal.id ? data.goal : g))
+            .sort((a, b) => a.targetDate.localeCompare(b.targetDate))
+        );
+        return;
+      }
+
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/savingsGoals/${goal.id}`;
+        try {
+          await updateDoc(doc(db, `users/${fbUid}/savingsGoals`, goal.id), {
+            title: cleanTitle,
+            targetAmount: target,
+            currentAmount: current,
+            targetDate: payload.targetDate,
+            status: nextStatus,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
       }
     },
-    [uid]
+    [authMode, fbUid, serverFetch]
   );
 
   const deleteSavingsGoal = useCallback(
     async (id: string) => {
-      if (!uid) return;
-      const path = `users/${uid}/savingsGoals/${id}`;
-      try {
-        await deleteDoc(doc(db, `users/${uid}/savingsGoals`, id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
+      if (authMode === "guest") {
+        const store = readGuestLedger();
+        store.goals = store.goals.filter((g) => g.id !== id);
+        writeGuestLedger(store);
+        setGoals([...store.goals].sort((a, b) => a.targetDate.localeCompare(b.targetDate)));
+        return;
+      }
+      if (authMode === "server") {
+        await serverFetch(`/api/ledger/goals/${id}`, { method: "DELETE" });
+        setGoals((prev) => prev.filter((g) => g.id !== id));
+        return;
+      }
+      if (authMode === "firebase" && fbUid) {
+        const path = `users/${fbUid}/savingsGoals/${id}`;
+        try {
+          await deleteDoc(doc(db, `users/${fbUid}/savingsGoals`, id));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        }
       }
     },
-    [uid]
+    [authMode, fbUid, serverFetch]
   );
 
   return {
-    user,
     authReady,
-    isVerified,
+    authMode,
     profile,
     incomes,
     expenses,
     budgets,
     goals,
     dataLoading,
-    refreshUser,
+    registerWithEmail,
+    loginWithEmail,
+    continueAsGuest,
+    signOutAll,
     updateMonthlyLimit,
     addIncome,
     updateIncome,

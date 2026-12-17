@@ -12,9 +12,10 @@ import {
 
 interface LandingPageProps {
   onOpenAuth: (mode: "login" | "register") => void;
+  onQuickStart: () => void;
 }
 
-export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth }) => {
+export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onQuickStart }) => {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [aiImgFailed, setAiImgFailed] = useState(false);
 
@@ -120,6 +121,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth }) => {
                   className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0"
                 >
                   Login
+                </button>
+              </div>
+              <div className="mt-4">
+                <button
+                  type="button"
+                  onClick={onQuickStart}
+                  className="text-xs font-medium text-slate-300 hover:text-white underline underline-offset-4 transition-colors"
+                >
+                  Or try SpendSmart instantly without an account →
                 </button>
               </div>
             </div>

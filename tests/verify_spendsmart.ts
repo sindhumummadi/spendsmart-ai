@@ -211,7 +211,162 @@ async function runTests() {
     "AI response must reference actual Food / ₹500 data"
   );
 
-  console.log("ALL SPENDSMART VERIFICATION TESTS PASSED (source=" + aiBody.source + ")");
+  // 7. Universal Email Auth & Server Ledger Persistence + Cross-User Isolation
+  const unauthLedger = await fetch("http://127.0.0.1:3000/api/ledger");
+  assert.equal(unauthLedger.status, 401, "Unauthenticated /api/ledger must return 401");
+
+  const testEmailA = `verify_a_${Date.now()}@example.com`;
+  const testEmailB = `verify_b_${Date.now()}@example.com`;
+
+  const regARes = await fetch("http://127.0.0.1:3000/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "SpendSmart-Web" },
+    body: JSON.stringify({
+      displayName: "Verify User A",
+      email: testEmailA,
+      password: "Password123!",
+    }),
+  });
+  assert.equal(regARes.status, 201, "Email registration must succeed with 201");
+  const regABody = (await regARes.json()) as { user: { uid: string }; token: string };
+  assert.ok(regABody.token.length > 20, "Session token must be issued");
+
+  // Duplicate email registration must return 409
+  const dupRegRes = await fetch("http://127.0.0.1:3000/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "SpendSmart-Web" },
+    body: JSON.stringify({
+      displayName: "Verify User A2",
+      email: testEmailA,
+      password: "Password123!",
+    }),
+  });
+  assert.equal(dupRegRes.status, 409, "Duplicate email registration must return 409");
+
+  // Wrong password login -> 401, correct password login -> 200
+  const badLogin = await fetch("http://127.0.0.1:3000/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "SpendSmart-Web" },
+    body: JSON.stringify({ email: testEmailA, password: "WrongPassword" }),
+  });
+  assert.equal(badLogin.status, 401, "Wrong password must return 401");
+
+  const goodLogin = await fetch("http://127.0.0.1:3000/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "SpendSmart-Web" },
+    body: JSON.stringify({ email: testEmailA, password: "Password123!" }),
+  });
+  assert.equal(goodLogin.status, 200, "Valid email/password login must return 200");
+  const loginBody = (await goodLogin.json()) as { token: string };
+  const headersA = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "SpendSmart-Web",
+    Authorization: `Bearer ${loginBody.token}`,
+  };
+
+  // Add Income (₹3,000) & duplicate guard
+  const addIncRes = await fetch("http://127.0.0.1:3000/api/ledger/incomes", {
+    method: "POST",
+    headers: headersA,
+    body: JSON.stringify({
+      source: "Stipend",
+      amount: 3000,
+      date: "2026-12-05",
+      description: "Test income",
+    }),
+  });
+  assert.equal(addIncRes.status, 201, "Creating income must return 201");
+  const incData = (await addIncRes.json()) as { income: { id: string } };
+
+  const dupIncRes = await fetch("http://127.0.0.1:3000/api/ledger/incomes", {
+    method: "POST",
+    headers: headersA,
+    body: JSON.stringify({
+      source: "Stipend",
+      amount: 3000,
+      date: "2026-12-05",
+      description: "Test income",
+    }),
+  });
+  assert.equal(dupIncRes.status, 409, "Server must reject duplicate income with 409");
+
+  // Add Expense (₹500) & duplicate guard
+  const addExpRes = await fetch("http://127.0.0.1:3000/api/ledger/expenses", {
+    method: "POST",
+    headers: headersA,
+    body: JSON.stringify({
+      name: "Lunch",
+      amount: 500,
+      category: "Food",
+      paymentMethod: "UPI",
+      date: "2026-12-06",
+      notes: "Test expense",
+    }),
+  });
+  assert.equal(addExpRes.status, 201, "Creating expense must return 201");
+  const expData = (await addExpRes.json()) as { expense: { id: string } };
+
+  // Fetch User A ledger & verify balance math
+  const ledgerARes = await fetch("http://127.0.0.1:3000/api/ledger", { headers: headersA });
+  assert.equal(ledgerARes.status, 200);
+  const ledgerABody = (await ledgerARes.json()) as {
+    incomes: Array<{ amount: number }>;
+    expenses: Array<{ amount: number }>;
+  };
+  assert.equal(ledgerABody.incomes.length, 1);
+  assert.equal(ledgerABody.expenses.length, 1);
+  assert.equal(ledgerABody.incomes[0].amount - ledgerABody.expenses[0].amount, 2500);
+
+  // Cross-user isolation: Register User B & verify cannot see or delete User A records
+  const regBRes = await fetch("http://127.0.0.1:3000/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "SpendSmart-Web" },
+    body: JSON.stringify({
+      displayName: "Verify User B",
+      email: testEmailB,
+      password: "Password123!",
+    }),
+  });
+  assert.equal(regBRes.status, 201);
+  const regBBody = (await regBRes.json()) as { token: string };
+  const headersB = {
+    "Content-Type": "application/json",
+    "X-Requested-With": "SpendSmart-Web",
+    Authorization: `Bearer ${regBBody.token}`,
+  };
+
+  const ledgerBRes = await fetch("http://127.0.0.1:3000/api/ledger", { headers: headersB });
+  const ledgerBBody = (await ledgerBRes.json()) as { incomes: unknown[]; expenses: unknown[] };
+  assert.equal(ledgerBBody.incomes.length, 0, "User B must not see User A incomes");
+  assert.equal(ledgerBBody.expenses.length, 0, "User B must not see User A expenses");
+
+  const crossDelInc = await fetch(`http://127.0.0.1:3000/api/ledger/incomes/${incData.income.id}`, {
+    method: "DELETE",
+    headers: headersB,
+  });
+  assert.equal(crossDelInc.status, 404, "User B must not be able to delete User A income");
+
+  const crossDelExp = await fetch(`http://127.0.0.1:3000/api/ledger/expenses/${expData.expense.id}`, {
+    method: "DELETE",
+    headers: headersB,
+  });
+  assert.equal(crossDelExp.status, 404, "User B must not be able to delete User A expense");
+
+  // Clean up User A records via API
+  const delIncRes = await fetch(`http://127.0.0.1:3000/api/ledger/incomes/${incData.income.id}`, {
+    method: "DELETE",
+    headers: headersA,
+  });
+  assert.equal(delIncRes.status, 200);
+  const delExpRes = await fetch(`http://127.0.0.1:3000/api/ledger/expenses/${expData.expense.id}`, {
+    method: "DELETE",
+    headers: headersA,
+  });
+  assert.equal(delExpRes.status, 200);
+
+  console.log(
+    "ALL SPENDSMART VERIFICATION TESTS PASSED (source=" + aiBody.source + ", auth+ledger=OK)"
+  );
 }
 
 runTests().catch((err) => {

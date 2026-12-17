@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { signOut } from "firebase/auth";
 import { Bell, Calendar, Menu, Sparkles } from "lucide-react";
 import { AuthModal } from "./components/AuthModal";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -14,7 +13,6 @@ import { SavingsGoals } from "./components/workspace/SavingsGoals";
 import { SidebarNav } from "./components/workspace/SidebarNav";
 import { SpendSmartAI } from "./components/workspace/SpendSmartAI";
 import { useFinanceData } from "./hooks/useFinanceData";
-import { auth } from "./lib/firebase";
 import { computeDashboardMetrics, getCurrentMonthKey } from "./lib/financeAnalytics";
 import { ActiveWorkspaceTab } from "./types/finance";
 
@@ -31,16 +29,18 @@ const TAB_TITLES: Record<ActiveWorkspaceTab, string> = {
 
 function SpendSmartApp() {
   const {
-    user,
     authReady,
-    isVerified,
+    authMode,
     profile,
     incomes,
     expenses,
     budgets,
     goals,
     dataLoading,
-    refreshUser,
+    registerWithEmail,
+    loginWithEmail,
+    continueAsGuest,
+    signOutAll,
     updateMonthlyLimit,
     addIncome,
     updateIncome,
@@ -63,20 +63,20 @@ function SpendSmartApp() {
   const [dismissedNotifications, setDismissedNotifications] = useState<string[]>([]);
 
   const monthlyLimit = profile?.monthlyLimit ?? 0;
+  const userKey = profile?.uid || authMode;
 
-  // Load persisted notification dismissals per authenticated user
   useEffect(() => {
-    if (!user?.uid) {
+    if (authMode === "none" || !userKey) {
       setDismissedNotifications([]);
       return;
     }
     try {
-      const saved = localStorage.getItem(`spendsmart_dismissed_${user.uid}`);
+      const saved = localStorage.getItem(`spendsmart_dismissed_${userKey}`);
       setDismissedNotifications(saved ? (JSON.parse(saved) as string[]) : []);
     } catch {
       setDismissedNotifications([]);
     }
-  }, [user?.uid]);
+  }, [authMode, userKey]);
 
   const metrics = useMemo(
     () =>
@@ -97,21 +97,21 @@ function SpendSmartApp() {
   );
 
   const handleDismissNotification = (id: string) => {
-    if (!user?.uid) return;
+    if (!userKey) return;
     const next = Array.from(new Set([...dismissedNotifications, id]));
     setDismissedNotifications(next);
     try {
-      localStorage.setItem(`spendsmart_dismissed_${user.uid}`, JSON.stringify(next));
+      localStorage.setItem(`spendsmart_dismissed_${userKey}`, JSON.stringify(next));
     } catch {
       // Ignore storage quota errors
     }
   };
 
   const handleRestoreNotifications = () => {
-    if (!user?.uid) return;
+    if (!userKey) return;
     setDismissedNotifications([]);
     try {
-      localStorage.removeItem(`spendsmart_dismissed_${user.uid}`);
+      localStorage.removeItem(`spendsmart_dismissed_${userKey}`);
     } catch {
       // Ignore storage quota errors
     }
@@ -128,17 +128,19 @@ function SpendSmartApp() {
     );
   }
 
-  // Show Landing Page + AuthModal if not signed in or email unverified
-  if (!user || !isVerified) {
-    const showVerificationModal = Boolean(user && !isVerified);
+  if (authMode === "none") {
     return (
       <>
-        <LandingPage onOpenAuth={(mode) => setAuthModalMode(mode)} />
-        {(authModalMode !== null || showVerificationModal) && (
+        <LandingPage
+          onOpenAuth={(mode) => setAuthModalMode(mode)}
+          onQuickStart={continueAsGuest}
+        />
+        {authModalMode !== null && (
           <AuthModal
-            initialMode={authModalMode || "login"}
-            unverifiedUser={showVerificationModal ? user : null}
-            onRefreshVerification={refreshUser}
+            initialMode={authModalMode}
+            onRegisterEmail={registerWithEmail}
+            onLoginEmail={loginWithEmail}
+            onContinueAsGuest={continueAsGuest}
             onClose={() => setAuthModalMode(null)}
           />
         )}
@@ -146,8 +148,8 @@ function SpendSmartApp() {
     );
   }
 
-  const displayName = profile?.displayName || user.displayName || "Student";
-  const displayEmail = profile?.email || user.email || "";
+  const displayName = profile?.displayName || "SpendSmart User";
+  const displayEmail = profile?.email || "";
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
@@ -159,7 +161,7 @@ function SpendSmartApp() {
         userEmail={displayEmail}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        onSignOut={() => signOut(auth)}
+        onSignOut={signOutAll}
       />
 
       <div className="flex-1 flex flex-col min-w-0">

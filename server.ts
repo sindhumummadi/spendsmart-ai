@@ -3,6 +3,7 @@ import express, { Request, Response } from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI } from "@google/genai";
+import { createAuthAndLedgerRouter } from "./server/authLedger";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -233,7 +234,10 @@ function buildRuleBasedAnalysis(
 
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   app.use(express.json({ limit: "1mb" }));
+
+  app.use("/api", createAuthAndLedgerRouter(__dirname));
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({ ok: true, geminiConfigured: Boolean(ai) });
