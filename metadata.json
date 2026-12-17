@@ -1,0 +1,6 @@
+{
+  "name": "SpendSmart – AI Smart Expense Tracker",
+  "description": "An AI-powered personal finance and smart expense management platform for students and everyday users to track income, daily expenses, category budgets, savings goals, and Gemini financial insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
